@@ -236,6 +236,8 @@ def demandas_pendentes() -> list[dict]:
             continue  # linha vazia criada sem querer no Notion
         prazo = props["Prazo"]["date"]
         itens.append({"titulo": titulo, "prazo": prazo["start"] if prazo else None,
+                      "fim": prazo.get("end") if prazo else None,
+                      "notas": "".join(t["plain_text"] for t in props.get("Notas", {}).get("rich_text", [])),
                       "prioridade": (props["Prioridade"]["select"] or {}).get("name")})
     itens.sort(key=lambda it: (it["prazo"] is None, it["prazo"] or ""))
     return itens

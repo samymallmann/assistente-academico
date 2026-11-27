@@ -1,11 +1,8 @@
 name: Bot da faculdade
 
 on:
-  # Horários de Manaus (UTC-4). O GitHub costuma atrasar de 5 a 15 min, então 6:40 chega antes das 7h.
-  # As execuções seguintes só trabalham se a primeira falhar (ex.: Claude indisponível).
-  schedule:
-    - cron: "40 10 * * *"      # 6:40
-    - cron: "30 11-17 * * *"   # 7:30, 8:30, ..., 13:30 (novas tentativas)
+  # Disparo por workflow_dispatch (ex.: cron-job.org chamando a API do GitHub): um resumo de manhã e,
+  # se quiser, checagens depois com verificar = true. O schedule do GitHub costuma atrasar horas.
   workflow_dispatch:
     inputs:
       forcar:
@@ -14,6 +11,10 @@ on:
         default: false
       verificar:
         description: "Depois do resumo do dia: só manda mensagem se chegou algo novo"
+        type: boolean
+        default: false
+      testar_gemini:
+        description: "Só testar a chave do Gemini (não roda o bot)"
         type: boolean
         default: false
       descobrir_ufam:
@@ -35,10 +36,10 @@ permissions:
 
 jobs:
   rodar:
+    runs-on: ubuntu-latest
     # Só roda em um repositório configurado (variável BOT_ATIVO = true em Settings → Variables).
     if: vars.BOT_ATIVO == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -59,6 +60,7 @@ jobs:
       - name: Rodar o bot
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           GOOGLE_REFRESH_TOKEN_PESSOAL: ${{ secrets.GOOGLE_REFRESH_TOKEN_PESSOAL }}
@@ -69,12 +71,14 @@ jobs:
           ECAMPUS_USUARIO: ${{ secrets.ECAMPUS_USUARIO }}
           ECAMPUS_SENHA: ${{ secrets.ECAMPUS_SENHA }}
         run: |
-          if [ "${{ inputs.descobrir_ufam }}" = "true" ]; then
+          if [ "${{ inputs.testar_gemini }}" = "true" ]; then
+            python -m bot.gemini
+          elif [ "${{ inputs.descobrir_ufam }}" = "true" ]; then
             python -m bot.fontes.ufam
           elif [ "${{ inputs.descobrir_ecampus }}" = "true" ]; then
             python -m bot.fontes.ecampus
           else
-            python -m bot ${{ inputs.forcar && '--forcar' || '' }} ${{ inputs.verificar && '--verificar' || '' }}
+            python -m bot ${{ inputs.forcar && '--forcar' || '' }} ${{ (inputs.verificar || github.event_name == 'schedule') && '--verificar' || '' }}
           fi
 
       # Guarda o estado (o que já foi visto) no próprio repositório.

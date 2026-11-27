@@ -38,7 +38,7 @@ def _rodar_claude(prompt: str) -> str:
     return resultado["result"]
 
 
-def _extrair_json(texto: str) -> dict:
+def extrair_json(texto: str) -> dict:
     inicio, fim = texto.find("{"), texto.rfind("}")
     if inicio < 0 or fim < inicio:
         raise ValueError(f"Resposta do Claude sem JSON: {texto[:300]}")
@@ -85,9 +85,10 @@ def _descrever_registrados(registrados: list[dict]) -> str:
     )
 
 
-def interpretar(hoje: date, itens: list[dict], registrados: list[dict] | None = None) -> dict:
+def montar_prompt(hoje: date, itens: list[dict], registrados: list[dict] | None = None) -> str:
+    """O mesmo prompt serve para o Claude e para o Gemini."""
     registrados = registrados or []
-    prompt = f"""Você organiza a agenda acadêmica de quem estuda engenharia na UFAM.
+    return f"""Você organiza a agenda acadêmica de quem estuda engenharia na UFAM.
 Hoje é {nome_dia(hoje)}, {data_br(hoje)} ({hoje.isoformat()}). Fuso: Manaus.
 
 Disciplinas (use SEMPRE a chave à esquerda):
@@ -147,4 +148,7 @@ Responda APENAS com um JSON neste formato, sem texto antes ou depois:
 
 {chr(10).join(_descrever_item(it) for it in itens)}
 """
-    return _extrair_json(_rodar_claude(prompt))
+
+
+def interpretar(hoje: date, itens: list[dict], registrados: list[dict] | None = None) -> dict:
+    return extrair_json(_rodar_claude(montar_prompt(hoje, itens, registrados)))

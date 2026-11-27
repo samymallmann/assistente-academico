@@ -13,7 +13,9 @@ import traceback
 from datetime import datetime, timedelta
 from html import escape
 
-from .claude import ClaudeIndisponivel, interpretar
+from . import gemini
+from .claude import ClaudeIndisponivel, interpretar as interpretar_claude
+from .gemini import GeminiIndisponivel
 from .destinos import calendario, notion, telegram
 from .fontes.classroom import buscar_atividades, buscar_avisos
 from .fontes.ecampus import ler_ecampus
@@ -149,6 +151,8 @@ class Execucao:
             item = itens_por_id.get(ev.get("item"), {})
             ref = str(ev.get("substitui") or "")
             if ref.startswith("R") and ref[1:].isdigit() and 1 <= int(ref[1:]) <= len(registrados) and ev.get("data"):
+                if (registrados[int(ref[1:]) - 1]["data"] or "")[:10] == ev["data"][:10]:
+                    continue  # só mencionou de novo o item já registrado, sem mudar a data
                 self.tentar("Notion (mudança de data)",
                             lambda: self.mudar_data_registrada(ev, registrados[int(ref[1:]) - 1], item), None)
                 continue
@@ -208,92 +212,131 @@ class Execucao:
             anteriores[disc] = atual
 
     # ---------- mensagem ----------
+    # Resumo da manhã: só compromissos e prazos de hoje até 6 dias depois, em Hoje / Amanhã / Próximos dias.
+    # Projetos pessoais, cursos e "ficar de olho" ficam no Notion para consulta, mas não entram no resumo.
 
-    def periodo_semana(self):
-        """De hoje até domingo; no fim de semana, a semana seguinte inteira."""
-        if self.hoje.weekday() >= 5:
-            segunda = mais_dias(self.hoje, 7 - self.hoje.weekday())
-            return segunda, mais_dias(segunda, 6), "da próxima semana"
-        return self.hoje, mais_dias(self.hoje, 6 - self.hoje.weekday()), "da semana"
+    @staticmethod
+    def _quando(texto: str) -> tuple:
+        """'2026-11-27' ou '2026-11-27T23:59:00.000-04:00' → (data no fuso local, 'HH:MM' ou None)."""
+        if len(texto) <= 10:
+            return para_data(texto), None
+        dt = datetime.fromisoformat(texto.replace("Z", "+00:00"))
+        if dt.tzinfo:
+            dt = dt.astimezone(agora().tzinfo)
+        return dt.date(), dt.strftime("%H:%M")
 
-    def _linha_item(self, p, com_data: bool) -> str:
-        """Uma prova/entrega do Notion. Prova ou apresentação de hoje ganha ⚠️."""
-        d = para_data(p["data"])
-        hora = f' {p["data"][11:16]}' if len(p["data"]) > 10 else ""
-        quando = f"{nome_dia(d)[:3]} {data_br(d)}{hora}" if com_data else (hora.strip() or "")
-        icone = ICONES.get(TIPO_NOTION_PARA_ICONE.get(p["tipo"], ""), "📌")
-        if d == self.hoje and p["tipo"] in ("Prova", "Apresentação"):
-            icone = "⚠️ " + icone
-        disc = f' ({escape(nome_disciplina(p["disciplina"]))})' if p["disciplina"] else ""
-        return f'  {icone} ' + (f"{quando} — " if quando else "") + f'{escape(p["titulo"])}{disc}'
+    @staticmethod
+    def _hora(hhmm: str | None) -> str:
+        if not hhmm:
+            return ""
+        h, m = hhmm.split(":")
+        return f"{int(h)}h" + ("" if m == "00" else m)
+
+    @staticmethod
+    def _dia_curto(d) -> str:
+        return f"{nome_dia(d)[:3]}, {data_br(d)}"
 
     @staticmethod
     def _motivo(p) -> str:
         m = re.search(r"Motivo: (.+)", p.get("observacoes") or "")
         return f" — {escape(m.group(1).strip())}" if m else ""
 
-    def _secao_demandas(self, demandas) -> str | None:
-        """Suas próprias tarefas (banco Demandas): sempre no fim da mensagem."""
-        if not demandas:
-            return None
-        linhas = []
-        for d in demandas:
-            prazo = para_data(d["prazo"]) if d["prazo"] else None
-            if prazo is None:
-                quando = ""
-            elif prazo < self.hoje:
-                quando = f" — ⚠️ <b>atrasada</b> (era {nome_dia(prazo)[:3]} {data_br(prazo)})"
-            elif prazo == self.hoje:
-                quando = " — ⚠️ <b>hoje</b>"
-            elif prazo == mais_dias(self.hoje, 1):
-                quando = " — ⚠️ <b>amanhã</b>"
-            else:
-                quando = f" — até {nome_dia(prazo)[:3]} {data_br(prazo)}"
-            linhas.append(f'  ▫️ {escape(d["titulo"])}{quando}')
-        return "✅ <b>Minhas demandas</b>\n" + "\n".join(linhas)
+    @staticmethod
+    def _tem_palavra(texto: str, palavras) -> bool:
+        return any(re.search(rf"(?<!\w){re.escape(p)}(?!\w)", texto, re.I) for p in palavras)
+
+    def _itens_do_resumo(self, proximas, demandas, ultimo):
+        """Monta (itens da janela, pendências vencidas, linhas de suspensão geral de hoje)."""
+        cfg = CONFIG.get("resumo", {})
+        itens, vencidas, topo = [], [], []
+
+        def no_periodo(inicio, fim):
+            """Primeiro dia do período que cai na janela (None se não cai)."""
+            dia = max(inicio, self.hoje)
+            return dia if dia <= min(fim, ultimo) else None
+
+        def ate(fim, dia):
+            return f" (até {self._dia_curto(fim)})" if fim > dia else ""
+
+        for p in proximas:
+            inicio, hora = self._quando(p["data"])
+            fim = self._quando(p["fim"])[0] if p.get("fim") else inicio
+            disc = f' ({escape(nome_disciplina(p["disciplina"]))})' if p["disciplina"] else ""
+            if p["tipo"] == "Aula cancelada":
+                dia = no_periodo(inicio, fim)
+                if dia is None:
+                    continue
+                texto = f'{escape(p["titulo"])}{ate(fim, dia)}{self._motivo(p)}'
+                if not p["disciplina"] and dia == self.hoje:
+                    topo.append(f"⚠️ <b>{texto}</b>")  # sem aula na UFAM toda: primeira coisa da mensagem
+                else:
+                    itens.append({"dia": dia, "hora": None, "texto": texto})
+            elif p["tipo"] in TIPOS_DA_SEMANA:
+                dia = no_periodo(inicio, fim) if fim > inicio else (inicio if self.hoje <= inicio <= ultimo else None)
+                if dia is None:
+                    continue
+                titulo = escape(p["titulo"])
+                if p["tipo"] in ("Prova", "Apresentação"):
+                    titulo = f"<b>{titulo}</b>"
+                itens.append({"dia": dia, "hora": hora if dia == inicio else None,
+                              "texto": f"{titulo}{disc}{ate(fim, dia)}"})
+
+        for d in demandas or []:
+            if not d["prazo"] or self._tem_palavra(f'{d["titulo"]} {d.get("notas") or ""}', cfg.get("ignorarDemandas", [])):
+                continue
+            inicio, hora = self._quando(d["prazo"])
+            fim = self._quando(d["fim"])[0] if d.get("fim") else inicio
+            if fim < self.hoje:
+                # Já passou: só vira pendência o que é tarefa. Curso, consulta, aula etc. simplesmente passaram.
+                if not self._tem_palavra(f'{d["titulo"]} {d.get("notas") or ""}', cfg.get("palavrasDeEvento", [])):
+                    vencidas.append((fim, f'{escape(d["titulo"])} — venceu {self._dia_curto(fim)}'))
+                continue
+            dia = no_periodo(inicio, fim)
+            if dia is None:
+                continue
+            itens.append({"dia": dia, "hora": hora if dia == inicio else None,
+                          "texto": f'{escape(d["titulo"])}{ate(fim, dia)}'})
+
+        itens.sort(key=lambda it: (it["dia"], it["hora"] or "99"))
+        vencidas.sort()
+        return itens, [t for _, t in vencidas], topo
 
     def montar_mensagem(self, proximas, demandas=None) -> str:
-        amanha = mais_dias(self.hoje, 1)
-        _, fim_semana, titulo_semana = self.periodo_semana()
-
-        def cobre(p, dia):
-            inicio = para_data(p["data"])
-            return inicio <= dia <= (para_data(p["fim"]) if p.get("fim") else inicio)
-
-        canceladas = [p for p in proximas if p["tipo"] == "Aula cancelada"]
-        tarefas = sorted((p for p in proximas if p["tipo"] in TIPOS_DA_SEMANA), key=lambda p: p["data"])
+        dias = CONFIG.get("resumo", {}).get("dias", 7)
+        amanha, ultimo = mais_dias(self.hoje, 1), mais_dias(self.hoje, dias - 1)
+        itens, vencidas, topo = self._itens_do_resumo(proximas, demandas, ultimo)
         partes = [f"🌅 <b>Bom dia! {nome_dia(self.hoje)}, {data_br(self.hoje)}</b>"]
+        if topo:
+            partes.append("\n".join(topo))
 
-        # Sem aula na UFAM toda hoje: é a primeira coisa da mensagem.
-        for p in canceladas:
-            if not p["disciplina"] and cobre(p, self.hoje):
-                ate = f' (até {nome_dia(para_data(p["fim"]))[:3]} {data_br(para_data(p["fim"]))})' \
-                    if p.get("fim") and para_data(p["fim"]) > self.hoje else ""
-                partes.append(f'⚠️ <b>{escape(p["titulo"])}</b>{ate}{self._motivo(p)}')
+        def linha(it, com_dia):
+            quando = [self._dia_curto(it["dia"])] if com_dia else []
+            if it["hora"]:
+                quando.append(self._hora(it["hora"]))
+            return "• " + (f'{" · ".join(quando)} — ' if quando else "") + it["texto"]
 
-        def secao_dia(titulo, dia):
-            linhas = [f'  ⚠️ <b>{escape(p["titulo"])}</b>{self._motivo(p)}' for p in canceladas
-                      if cobre(p, dia) and (p["disciplina"] or dia != self.hoje)]
-            linhas += [self._linha_item(p, com_data=False) for p in tarefas if para_data(p["data"]) == dia]
-            return f"{titulo}\n" + ("\n".join(linhas) if linhas else "  Nada marcado")
+        secoes = [
+            ("🔴 <b>Hoje</b>", [i for i in itens if i["dia"] == self.hoje], False),
+            (f"🟠 <b>Amanhã</b> · {data_br(amanha)}", [i for i in itens if i["dia"] == amanha], False),
+            ("📅 <b>Próximos dias</b>", [i for i in itens if i["dia"] > amanha], True),
+        ]
+        for titulo, lista, com_dia in secoes:
+            if lista:
+                partes.append(titulo + "\n" + "\n".join(linha(i, com_dia) for i in lista))
+        if not itens and not topo:
+            partes.append("Nenhum compromisso ou prazo nos próximos 7 dias.")
 
-        partes.append(secao_dia(f"📌 <b>Hoje</b> ({nome_dia(self.hoje)[:3]} {data_br(self.hoje)})", self.hoje))
-        partes.append(secao_dia(f"📆 <b>Amanhã</b> ({nome_dia(amanha)[:3]} {data_br(amanha)})", amanha))
-
-        resto = [p for p in tarefas if amanha < para_data(p["data"]) <= fim_semana]
-        partes.append(f"📅 <b>Provas e trabalhos {titulo_semana}</b>\n" + (
-            "\n".join(self._linha_item(p, com_data=True) for p in resto) if resto else "  Nada além disso 🎉"))
-
-        # Aula cancelada de hoje/amanhã já aparece nas seções acima; o resto dos avisos vai para Novidades.
-        avisos = [a for a in self.avisos if not (a["tipo"] == "aula_cancelada" and a["inicio"]
-                  and a["inicio"] <= amanha and (a["fim"] or a["inicio"]) >= self.hoje)]
-        novidades = [("⚠️ " if a["urgente"] else "") + a["linha"] for a in avisos] + self.novidades
+        # Novidades que não aparecem nas seções: notas/faltas e avisos sem data (o resto já está no Notion).
+        novidades = [("⚠️ " if a["urgente"] else "") + a["linha"] for a in self.avisos if not a["inicio"]]
+        novidades += [n for n in self.novidades if not n.startswith(("🆕", "🔁"))]
         if novidades:
             partes.append("🆕 <b>Novidades</b>\n" + "\n".join(novidades))
-        if secao := self._secao_demandas(demandas):
-            partes.append(secao)
+        if vencidas:
+            partes.append("⏳ <b>Pendentes</b>\n" + "\n".join(f"• {v}" for v in vencidas[:5]))
         if self.erros:
             partes.append("🛠️ <b>Problemas nesta execução</b>\n" + "\n".join(f"  • {escape(e[:200])}" for e in self.erros))
+        if len(partes) == 2 and not itens and not topo:
+            return partes[1]  # nada para mostrar: só a frase, sem o "Bom dia"
         return "\n\n".join(partes)
 
     def enviar_atualizacao(self):
@@ -306,6 +349,54 @@ class Execucao:
         if self.erros:
             partes.append("🛠️ <b>Problemas nesta execução</b>\n" + "\n".join(f"  • {escape(e[:200])}" for e in self.erros))
         self.enviar("\n\n".join(partes))
+
+    # ---------- IA ----------
+
+    def interpretar(self, textos, registrados) -> dict:
+        """IA principal (config "ia": "claude" ou "gemini"). Na fase de teste, o Gemini roda junto só para comparar."""
+        if CONFIG.get("ia", "claude") == "gemini":
+            return self.interpretar_gemini_com_reserva(textos, registrados)
+        resultado = interpretar_claude(self.hoje, textos, registrados)
+        if CONFIG.get("compararGemini") and gemini.configurado():
+            self.tentar("Comparação com o Gemini", lambda: self.comparar_gemini(textos, registrados, resultado), None)
+        return resultado
+
+    def interpretar_gemini_com_reserva(self, textos, registrados) -> dict:
+        """Gemini primeiro (já troca de modelo sozinho). Se nenhum responder, tenta de novo a cada 5 minutos;
+        passado o limite (padrão 15 min), o Claude interpreta esta execução."""
+        import time
+        intervalo = 5
+        tentativas = max(1, CONFIG.get("geminiEsperaMinutos", 15) // intervalo)
+        for tentativa in range(1, tentativas + 1):
+            try:
+                return gemini.interpretar(self.hoje, textos, registrados)
+            except GeminiIndisponivel as e:
+                erro = e
+                if tentativa < tentativas:
+                    print(f"Gemini indisponível ({e}); nova tentativa em {intervalo} min.")
+                    time.sleep(intervalo * 60)
+        print(f"Gemini indisponível depois de {tentativas} tentativas ({erro}); o Claude assume esta execução.")
+        self.erros.append(f"Gemini indisponível; o Claude interpretou desta vez ({str(erro)[:120]})")
+        return interpretar_claude(self.hoje, textos, registrados)
+
+    def comparar_gemini(self, textos, registrados, resultado_claude):
+        """Registra no log e no state.json se o Gemini chegou nos mesmos eventos que o Claude (não grava nada)."""
+        def assinaturas(res):
+            return sorted(f'{e.get("tipo")}|{e.get("disciplina")}|{e.get("data")}|{e.get("data_fim") or ""}|'
+                          f'{e.get("abrangencia") or ""}|{e.get("substitui") or ""}' for e in res.get("eventos", []))
+        registro = {"quando": agora().isoformat(timespec="minutes"), "itens": len(textos),
+                    "claude": assinaturas(resultado_claude)}
+        try:
+            res_gemini = gemini.interpretar(self.hoje, textos, registrados)
+            registro["gemini"] = assinaturas(res_gemini)
+            registro["iguais"] = registro["gemini"] == registro["claude"]
+            registro["titulosGemini"] = [e.get("titulo") for e in res_gemini.get("eventos", [])]
+        except GeminiIndisponivel as e:
+            registro["erroGemini"] = str(e)[:300]
+        print(f"Comparação IA: {registro}")
+        historico = self.estado.setdefault("comparacaoIA", [])
+        historico.append(registro)
+        del historico[:-40]
 
     def enviar(self, texto: str):
         if self.teste:
@@ -349,11 +440,11 @@ class Execucao:
         if textos:
             registrados = self.tentar("Notion (pendentes)", lambda: notion.avaliacoes_pendentes(self.hoje), [])
             try:
-                resultado = interpretar(self.hoje, textos, registrados)
-            except ClaudeIndisponivel as e:
+                resultado = self.interpretar(textos, registrados)
+            except (ClaudeIndisponivel, GeminiIndisponivel) as e:
                 if verificar:
                     # Não avança "desde": a próxima execução analisa de novo os mesmos e-mails/avisos.
-                    print(f"Claude indisponível: {e}")
+                    print(f"IA indisponível: {e}")
                     self.enviar_atualizacao()
                     if not self.teste:
                         salvar_estado(self.estado)
@@ -371,10 +462,10 @@ class Execucao:
         if verificar:
             self.enviar_atualizacao()
         else:
-            _, fim, _ = self.periodo_semana()
+            fim = mais_dias(self.hoje, CONFIG.get("resumo", {}).get("dias", 7) - 1)
             # Começa uns dias antes para pegar suspensões de vários dias que já estão valendo.
-            proximas = self.tentar("Notion (semana)", lambda: notion.proximas_avaliacoes(
-                mais_dias(self.hoje, -14), max(fim, mais_dias(self.hoje, 1))), [])
+            proximas = self.tentar("Notion (próximos dias)", lambda: notion.proximas_avaliacoes(
+                mais_dias(self.hoje, -14), fim), [])
             demandas = self.tentar("Notion (demandas)", notion.demandas_pendentes, [])
             self.enviar(self.montar_mensagem(proximas, demandas))
 
@@ -411,7 +502,7 @@ class Execucao:
         hoje_iso = self.hoje.isoformat()
         if self.estado.get("alertaParcial") != hoje_iso:
             partes = [f"🌅 <b>Bom dia! {nome_dia(self.hoje)}, {data_br(self.hoje)}</b>",
-                      "⏳ <i>O Claude está indisponível agora (limite do Pro?). Vou tentar de novo a cada hora.</i>"]
+                      "⏳ <i>A IA está indisponível agora. Vou tentar de novo na próxima checagem.</i>"]
             urgentes = detectar_urgentes(textos)
             if urgentes:
                 partes.append("⚠️ <b>Possíveis avisos urgentes</b>\n" + "\n".join(
